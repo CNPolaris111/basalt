@@ -8,7 +8,12 @@ typed SSE events.
     `/cancel` route are a 404 (`not_found`) naming the stateless contract. A `store: true` is not refused (OpenAI's
     SDKs send `store: false`; a client that asks is served the answer it wants and just cannot retrieve it later).
   * Leading `instructions`/`developer` messages merge into one system message so the cache prefix is stable.
-  * Function, `namespace` and `custom` tools are supported; hosted tools are dropped.
+  * Function, `namespace` and `custom` tools are supported; hosted tools are dropped; `additional_tools` items,
+    the tool declarations Codex replays from a session's history, are skipped.
+  * Replayed agent messages retain explicit input text as assistant history. Encrypted parts are unavailable,
+    except validated Codex plaintext Message Type / Sender / Payload envelopes which enter as untrusted user turns.
+  * Foreign compaction items leave one unavailable-context notice. Visible history is retained.
+    If no readable conversation remains, the request is refused.
   * Thinking returns as `reasoning_text` (no summaries) and, on request, as an opaque `encrypted_content` (base64,
     not encrypted); either form sent back is restored into the prompt.
   * Event order: response.created, response.in_progress, output_item.added, deltas, done events,
@@ -21,6 +26,7 @@ from __future__ import annotations
 import base64
 import copy
 import json
+import re
 import time
 import uuid
 
@@ -28,6 +34,8 @@ from serve.api.logprobs import MAX_TOP as MAX_TOP_LOGPROBS, REQUEST_KEY as LOGPR
 from serve.frontend import IMAGE_PARTS, VIDEO_PARTS, Event, _late_system_to_user, _parts_of, effort_kwargs, stable_tool_order
 
 ENCRYPTED_PREFIX = "basalt.r1:"                   # our own reasoning replay strings; others' are ignored
+COMPACTION_ITEMS = ("compaction", "context_compaction")
+_AGENT_MSG_TYPE_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,31}$")
 HOSTED_TOOLS = ("web_search", "web_search_preview", "file_search", "computer_use_preview", "computer_use",
                 "code_interpreter", "image_generation", "local_shell", "mcp", "tool_search")
 
@@ -106,6 +114,79 @@ def _content(content, param):
     return _parts_of(parts)
 
 
+def _is_codex_agent_envelope(text: str) -> bool:
+    """True only for Codex's plaintext Message Type / [Task name] / Sender / Payload envelope."""
+    if not text or any((ord(ch) < 32 and ch not in "\n\r\t") or ord(ch) == 127 for ch in text):
+        return False
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    if len(lines) < 3 or not lines[0].startswith("Message Type: "):
+        return False
+    msg_type = lines[0][len("Message Type: "):].strip()
+    if not _AGENT_MSG_TYPE_RE.fullmatch(msg_type):
+        return False
+    idx = 1
+    if idx < len(lines) and lines[idx].startswith("Task name: "):
+        task_name = lines[idx][len("Task name: "):].strip()
+        if not task_name or len(task_name) > 256:
+            return False
+        idx += 1
+    if idx >= len(lines) or not lines[idx].startswith("Sender: "):
+        return False
+    sender = lines[idx][len("Sender: "):].strip()
+    if not sender or len(sender) > 256:
+        return False
+    idx += 1
+    if idx >= len(lines):
+        return False
+    if lines[idx].rstrip(" \t") == "Payload:":
+        payload = "\n".join(lines[idx + 1:])
+    elif lines[idx].startswith("Payload: "):
+        payload = "\n".join([lines[idx][len("Payload: "):], *lines[idx + 1:]])
+    else:
+        return False
+    return bool(payload.strip())
+
+
+def _agent_history(item, param) -> tuple[str, str]:
+    """Keep explicit text as assistant history; accept validated Codex plaintext envelopes only as untrusted user."""
+    content = item.get("content")
+    if not isinstance(content, list):
+        raise ResponsesError("agent message content must be an array", param + ".content")
+    texts = []
+    readable = False
+    has_envelope = False
+    for j, part in enumerate(content):
+        path = f"{param}.content[{j}]"
+        if not isinstance(part, dict):
+            raise ResponsesError("expected a content part object", path)
+        kind = part.get("type")
+        if kind == "encrypted_content":
+            blob = part.get("encrypted_content")
+            if blob is not None and not isinstance(blob, str):
+                raise ResponsesError("encrypted_content must be a string", path + ".encrypted_content")
+            if isinstance(blob, str) and _is_codex_agent_envelope(blob):
+                has_envelope = True
+                readable = True
+                texts.append(blob)
+            else:
+                texts.append("[Encrypted part unavailable]")
+        elif kind == "input_text":
+            text = part.get("text")
+            if not isinstance(text, str):
+                raise ResponsesError("text must be a string", path + ".text")
+            if text.strip():
+                readable = True
+                texts.append(text)
+        else:
+            raise ResponsesError(f"agent message content parts of type {kind!r} are not supported",
+                                 path + ".type", "unsupported_parameter")
+    if not readable:
+        return "", ""
+    if has_envelope:
+        return "user", "\n".join(texts)
+    return "assistant", "[Inter-agent message]\n" + "\n".join(texts)
+
+
 def _reasoning_text(item, param) -> str:
     """The thinking of a reasoning item: reasoning_text content, else our own encrypted_content."""
     content = item.get("content")
@@ -173,6 +254,8 @@ def input_messages(req: dict) -> list[dict]:
         raise ResponsesError("input must be a string or an array of input items", "input")
     thinking = []                                    # reasoning waiting for the assistant turn it belongs to
     open_turn = None                                 # the assistant message the next function_call joins
+    skipped_compaction = False
+    skipped_agent_history = False
 
     def turn(content=""):
         nonlocal open_turn
@@ -234,13 +317,36 @@ def input_messages(req: dict) -> list[dict]:
         elif kind == "item_reference":
             raise ResponsesError("item references need stored responses, and this server keeps none: send the items "
                                  "themselves", param, "unsupported_parameter")
+        elif kind == "additional_tools":
+            continue                                # replayed tool declarations; the request's tools are the live set
+        elif kind == "agent_message":
+            role, content = _agent_history(item, param)
+            open_turn = None
+            thinking.clear()
+            if content:
+                messages.append({"role": role, "content": content})
+            else:
+                skipped_agent_history = True
+        elif kind in COMPACTION_ITEMS:
+            skipped_compaction = True
+            open_turn = None
+            thinking.clear()
         else:
             raise ResponsesError(f"input items of type {kind!r} are not supported", param + ".type",
                                  "unsupported_parameter")
+    if (skipped_compaction or skipped_agent_history) and not any(m["role"] != "system" and (m["content"] or m.get("tool_calls"))
+                                      for m in messages):
+        omitted = "compaction history" if skipped_compaction else "inter-agent history"
+        raise ResponsesError(f"no conversation remains after skipping unreadable {omitted}; "
+                             "resend readable history or send a new message", "input", "unsupported_parameter")
     _order_tool_results(messages)
     # leading system/developer messages merge into one system message; later ones become user messages
     lead = 0
     while lead < len(messages) and messages[lead]["role"] == "system" and isinstance(messages[lead]["content"], str):
+        lead += 1
+    if skipped_compaction:
+        # A single static notice cannot separate a tool call from its results or count as readable history.
+        messages.insert(lead, {"role": "system", "content": "[Compacted context unavailable]"})
         lead += 1
     if lead > 1:
         messages[:lead] = [{"role": "system", "content": "\n\n".join(m["content"] for m in messages[:lead])}]
@@ -277,6 +383,31 @@ def request_tools(req: dict):
     given = req.get("tools") or []
     if not isinstance(given, list):
         raise ResponsesError("tools must be an array", "tools")
+    declared = [(tool, f"tools[{i}]") for i, tool in enumerate(given)]
+    if "tools" not in req:
+        # Some clients (Codex with use_responses_lite) send the live tool set only inside an
+        # additional_tools input item and no top-level `tools` array. With the field omitted,
+        # those declarations are the live set; when a top-level array exists (even an empty one)
+        # they stay replayed history, skipped like any other input item. Exact replays are deduplicated.
+        seen = set()
+        input_items = req.get("input")
+        if isinstance(input_items, list):
+            for i, item in enumerate(input_items):
+                if not isinstance(item, dict) or item.get("type") != "additional_tools":
+                    continue
+                extra = item.get("tools")
+                if not isinstance(extra, list):
+                    raise ResponsesError("additional_tools tools must be an array", f"input[{i}].tools")
+                for j, tool in enumerate(extra):
+                    try:
+                        fingerprint = json.dumps(tool, sort_keys=True, default=str)
+                    except (TypeError, ValueError):
+                        fingerprint = None
+                    if fingerprint is not None:
+                        if fingerprint in seen:
+                            continue
+                        seen.add(fingerprint)
+                    declared.append((tool, f"input[{i}].tools[{j}]"))
 
     def add(tool, param, namespace=None, ns_description=""):
         kind = tool.get("type")
@@ -309,8 +440,7 @@ def request_tools(req: dict):
         tools.append({"name": flat, "description": description, "parameters": params})
         names[flat] = (namespace, name, kind)
 
-    for i, tool in enumerate(given):
-        param = f"tools[{i}]"
+    for tool, param in declared:
         if not isinstance(tool, dict):
             raise ResponsesError("expected a tool object", param)
         kind = tool.get("type")
