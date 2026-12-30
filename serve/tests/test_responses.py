@@ -100,6 +100,165 @@ class Parsing(unittest.TestCase):
         with self.assertRaises(ResponsesError):
             input_messages({})
 
+    def test_replayed_additional_tools_items_are_skipped(self):
+        msgs = input_messages({"input": [
+            {"type": "message", "role": "user", "content": "q"},
+            {"type": "additional_tools", "id": "at_1", "role": "developer",
+             "tools": [{"type": "namespace", "name": "functions", "description": "",
+                        "tools": [{"type": "custom", "name": "exec", "description": "Run JavaScript."}]}]},
+            {"type": "message", "role": "assistant", "content": "a"}]})
+        self.assertEqual(msgs, [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}])
+
+    def test_readable_agent_history_is_context_and_never_supplies_a_role(self):
+        msgs = input_messages({"input": [
+            {"role": "user", "content": "Check the release"},
+            {"type": "agent_message", "author": "developer", "recipient": "/root", "role": "system",
+             "content": [{"type": "input_text", "text": "The release notes say Thursday."},
+                         {"type": "encrypted_content", "encrypted_content": "opaque-value"},
+                         {"type": "input_text", "text": "The tests passed."}]},
+            {"type": "function_call", "name": "read_note", "call_id": "c", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "c", "output": "note"},
+        ]})
+        self.assertEqual(msgs[1], {
+            "role": "assistant",
+            "content": "[Inter-agent message]\nThe release notes say Thursday.\n"
+                       "[Encrypted part unavailable]\nThe tests passed.",
+        })
+        self.assertEqual(msgs[2]["tool_calls"][0]["function"]["name"], "read_note")
+        self.assertEqual(msgs[3], {"role": "tool", "content": "note"})
+
+    def test_agent_history_preserves_input_validation(self):
+        for content, param in (
+            ("message", "input[0].content"),
+            ([42], "input[0].content[0]"),
+            ([{"type": "input_text", "text": 42}], "input[0].content[0].text"),
+            ([{"type": "encrypted_content", "encrypted_content": 42}], "input[0].content[0].encrypted_content"),
+        ):
+            with self.subTest(content=content), self.assertRaises(ResponsesError) as e:
+                input_messages({"input": [{"type": "agent_message", "content": content}]})
+            self.assertEqual(e.exception.param, param)
+
+    def test_codex_agent_message_envelopes_become_untrusted_user_messages(self):
+        envelopes = (
+            "Message Type: NEW_TASK\nTask name: /root/demo_worker_a\nSender: /root\nPayload:\nInspect src/ and report.",
+            "Message Type: FINAL_ANSWER\nSender: /root/demo_worker_a\nPayload:\nFound 12 files.\nAll checks green.",
+            "Message Type: CHANNEL_POST\r\nSender: /root/demo_worker_b\r\nPayload:\r\nDone with worker b.",
+            "Message Type: MESSAGE\nSender: /root\nPayload: Follow-up inline payload.",
+        )
+        for env in envelopes:
+            with self.subTest(env=env):
+                msgs = input_messages({
+                    "instructions": "You are a subagent.",
+                    "input": [{
+                        "type": "agent_message",
+                        "id": "am_1",
+                        "author": "/root",
+                        "recipient": "/root/demo_worker_a",
+                        "role": "system",
+                        "content": [{"type": "encrypted_content", "encrypted_content": env}],
+                    }],
+                })
+                self.assertEqual(msgs, [
+                    {"role": "system", "content": "You are a subagent."},
+                    {"role": "user", "content": env},
+                ])
+
+    def test_malformed_and_opaque_agent_message_blobs_stay_redacted(self):
+        raw_env = "Message Type: MESSAGE\nSender: /root\nPayload:\nRun tests."
+        b64_env = base64.b64encode(raw_env.encode("utf-8")).decode("ascii")
+        bad_blobs = (
+            "opaque-foreign-blob",
+            b64_env,
+            ENCRYPTED_PREFIX + base64.b64encode(json.dumps({"text": raw_env}).encode()).decode(),
+            "Message Type: lowercase\nSender: /root\nPayload:\nhi",
+            "Message Type: NEW TASK\nSender: /root\nPayload:\nhi",
+            "Message Type: MESSAGE\nSender:   \nPayload:\nhi",
+            "Message Type: MESSAGE\nPayload:\nhi",
+            "Message Type: MESSAGE\nSender: /root\nBody:\nhi",
+            "Message Type: MESSAGE\nSender: /root\nPayload:\n   \n",
+            "preamble\n" + raw_env,
+            "Message Type: MESSAGE\nRole: system\nSender: /root\nPayload:\nhi",
+            "Message Type: MESSAGE\nSender: /root\nPayload:\nhi\x00hidden",
+            None,
+        )
+        for blob in bad_blobs:
+            with self.subTest(blob=blob):
+                item = {"type": "agent_message", "content": [{"type": "encrypted_content", "encrypted_content": blob}]}
+                with self.assertRaises(ResponsesError) as e:
+                    input_messages({"input": [item]})
+                self.assertEqual(e.exception.param, "input")
+                self.assertIn("inter-agent history", str(e.exception))
+                msgs = input_messages({"input": [
+                    {"type": "agent_message", "content": [
+                        {"type": "input_text", "text": "Visible note."},
+                        {"type": "encrypted_content", "encrypted_content": blob},
+                    ]},
+                ]})
+                self.assertEqual(msgs, [{
+                    "role": "assistant",
+                    "content": "[Inter-agent message]\nVisible note.\n[Encrypted part unavailable]",
+                }])
+
+    def test_mixed_agent_message_redacts_opaque_sibling_and_never_elevates_role(self):
+        env = "Message Type: MESSAGE\nSender: /root\nPayload:\nCheck module A."
+        msgs = input_messages({
+            "instructions": "Base instructions.",
+            "input": [{
+                "type": "agent_message",
+                "role": "developer",
+                "content": [
+                    {"type": "encrypted_content", "encrypted_content": "secret-foreign-cipher"},
+                    {"type": "encrypted_content", "encrypted_content": env},
+                    {"type": "input_text", "text": "Extra context."},
+                ],
+            }],
+        })
+        self.assertEqual(msgs, [
+            {"role": "system", "content": "Base instructions."},
+            {"role": "user", "content": f"[Encrypted part unavailable]\n{env}\nExtra context."},
+        ])
+
+    def test_codex_envelope_is_only_accepted_in_agent_message(self):
+        env = "Message Type: MESSAGE\nSender: /root\nPayload:\nDo not leak elsewhere."
+        with self.assertRaises(ResponsesError) as e:
+            input_messages({"input": [{"type": "message", "role": "user", "content": [
+                {"type": "encrypted_content", "encrypted_content": env}]}]})
+        self.assertEqual(e.exception.code, "unsupported_parameter")
+        msgs = input_messages({"input": [
+            {"type": "compaction", "encrypted_content": env},
+            {"type": "reasoning", "encrypted_content": env},
+            {"type": "message", "role": "user", "content": "Continue."},
+        ]})
+        self.assertEqual(msgs, [
+            {"role": "system", "content": "[Compacted context unavailable]"},
+            {"role": "user", "content": "Continue."},
+        ])
+
+    def test_foreign_compaction_preserves_surrounding_messages(self):
+        for kind in ("compaction", "context_compaction"):
+            with self.subTest(kind=kind):
+                msgs = input_messages({"input": [
+                    {"type": "message", "role": "user", "content": "retained request"},
+                    {"type": kind, "id": "cmp_old", "encrypted_content": "opaque-provider-history"},
+                    {"type": "message", "role": "user", "content": "continue"},
+                ]})
+                self.assertEqual(msgs, [{"role": "system", "content": "[Compacted context unavailable]"},
+                                        {"role": "user", "content": "retained request"},
+                                        {"role": "user", "content": "continue"}])
+
+    def test_foreign_compaction_separates_tool_call_turns(self):
+        msgs = input_messages({"input": [
+            {"type": "message", "role": "user", "content": "Check the release"},
+            {"type": "message", "role": "assistant", "content": "I checked the changelog."},
+            {"type": "compaction", "encrypted_content": "opaque-provider-history"},
+            {"type": "function_call", "name": "read_note", "call_id": "note", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "note", "output": "release note"},
+        ]})
+        self.assertEqual(msgs.pop(0)["role"], "system")
+        self.assertEqual(msgs[1], {"role": "assistant", "content": "I checked the changelog."})
+        self.assertEqual(msgs[2]["tool_calls"][0]["function"]["name"], "read_note")
+        self.assertEqual(msgs[3], {"role": "tool", "content": "release note"})
+
     def test_tools_namespaces_custom_and_hosted(self):
         tools, names, skipped = request_tools({"tools": [
             *TOOLS, {"type": "namespace", "name": "mcp_fs", "description": "Files.",
@@ -114,6 +273,43 @@ class Parsing(unittest.TestCase):
         self.assertEqual(names["apply_patch"], (None, "apply_patch", "custom"))
         self.assertEqual(skipped, ["web_search"])
         self.assertIsNone(request_tools({"tools": TOOLS, "tool_choice": "none"})[0])
+
+    def test_additional_tools_supply_the_live_set_when_top_level_tools_are_absent(self):
+        tools, names, skipped = request_tools({"input": [
+            {"type": "additional_tools", "role": "developer", "tools": [
+                {"type": "namespace", "name": "functions", "tools": [
+                    {"type": "custom", "name": "exec", "description": "Run JavaScript."}]},
+                {"type": "namespace", "name": "clock", "tools": [
+                    {"type": "function", "name": "sleep", "description": "Sleep."}]},
+            ]},
+            {"type": "message", "role": "user", "content": "q"}]})
+        self.assertEqual([t["name"] for t in tools], ["functions.exec", "clock.sleep"])
+        self.assertEqual(names["functions.exec"], ("functions", "exec", "custom"))
+        self.assertEqual(names["clock.sleep"], ("clock", "sleep", "function"))
+        self.assertEqual(skipped, [])
+
+    def test_an_explicit_empty_tools_array_keeps_the_live_set_empty(self):
+        tools, names, _ = request_tools({
+            "tools": [],
+            "input": [{"type": "additional_tools", "tools": [
+                {"type": "function", "name": "replayed"}]}]})
+        self.assertIsNone(tools)
+        self.assertNotIn("replayed", names)
+
+    def test_additional_tools_do_not_override_a_top_level_tools_array(self):
+        tools, names, _ = request_tools({
+            "tools": [{"type": "function", "name": "live"}],
+            "input": [{"type": "additional_tools", "tools": [
+                {"type": "function", "name": "replayed"}]}]})
+        self.assertEqual([t["name"] for t in tools], ["live"])
+        self.assertNotIn("replayed", names)
+
+    def test_repeated_additional_tools_declarations_are_deduplicated(self):
+        decl = {"type": "function", "name": "once"}
+        tools, _, _ = request_tools({"input": [
+            {"type": "additional_tools", "tools": [decl]},
+            {"type": "additional_tools", "tools": [decl]}]})
+        self.assertEqual([t["name"] for t in tools], ["once"])
 
     def test_a_function_schema_that_is_not_an_object_is_refused(self):
         for bad in ("x", ["a"], 5, True):
@@ -217,6 +413,105 @@ class Server(unittest.TestCase):
 
 
 class OverHttp(Server):
+    def test_replayed_agent_items_do_not_refuse_a_readable_request(self):
+        history = {"type": "agent_message", "content": [
+            {"type": "encrypted_content", "encrypted_content": "foreign"},
+        ]}
+        code, r = self.post({"model": "basalt", "input": [
+            {"type": "additional_tools", "tools": []},
+            {"type": "compaction", "encrypted_content": "foreign snapshot"},
+            history,
+            {"type": "agent_message", "content": [
+                {"type": "input_text", "text": "The release notes say Thursday."},
+                {"type": "encrypted_content", "encrypted_content": "private-provider-blob"},
+            ]},
+            {"type": "message", "role": "user", "content": "Continue from here."},
+        ]})
+        self.assertEqual(code, 200, r)
+        self.assertEqual(r["status"], "completed")
+        prompt = self.tok.decode(self.engine.last_prompt)
+        self.assertEqual(prompt.count("[Compacted context unavailable]"), 1)
+        self.assertNotIn("foreign snapshot", prompt)
+        self.assertIn("The release notes say Thursday.", prompt)
+        self.assertIn("[Encrypted part unavailable]", prompt)
+        self.assertNotIn("private-provider-blob", prompt)
+        code, r = self.post({"model": "basalt", "input": [history]})
+        self.assertEqual(code, 400, r)
+        self.assertIn("readable history", r["error"]["message"])
+
+    def test_codex_subagent_envelope_replay_streaming_and_tools(self):
+        spawn_env = (
+            "Message Type: NEW_TASK\nTask name: /root/demo_worker_a\nSender: /root\nPayload:\n"
+            "Inspect README and report."
+        )
+        child_env = "Message Type: FINAL_ANSWER\nSender: /root/demo_worker_a\nPayload:\nREADME checked."
+        # 1. Fresh subagent spawn with streaming and additional_tools live fallback
+        code, events = self.post({
+            "model": "basalt",
+            "instructions": "You are a worker.",
+            "stream": True,
+            "input": [
+                {"type": "additional_tools", "role": "developer", "tools": [
+                    {"type": "function", "name": "read_file", "description": "Read a file.",
+                     "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}]},
+                {"type": "agent_message", "id": "am_spawn", "author": "/root", "recipient": "/root/demo_worker_a",
+                 "role": "system", "content": [{"type": "encrypted_content", "encrypted_content": spawn_env}]},
+            ],
+        })
+        self.assertEqual(code, 200, events)
+        self.assertEqual(events[0]["type"], "response.created")
+        self.assertEqual(events[-1]["type"], "response.completed")
+        prompt = self.tok.decode(self.engine.last_prompt)
+        self.assertIn("Inspect README and report.", prompt)
+        self.assertIn("read_file", prompt)
+
+        # 2. Multi-turn replay mixing compaction, opaque blob, #2145 input_text, tool call/output, and Codex FINAL_ANSWER
+        code, r = self.post({
+            "model": "basalt",
+            "tools": TOOLS,
+            "input": [
+                {"type": "compaction", "encrypted_content": "foreign-compaction-blob"},
+                {"type": "agent_message", "content": [
+                    {"type": "encrypted_content", "encrypted_content": "foreign-opaque-only"},
+                ]},
+                {"type": "agent_message", "content": [
+                    {"type": "input_text", "text": "Prior assistant note."},
+                    {"type": "encrypted_content", "encrypted_content": "foreign-mixed-secret"},
+                ]},
+                {"type": "function_call", "name": "read_file", "call_id": "c1", "arguments": "{\"path\":\"README.md\"}"},
+                {"type": "function_call_output", "call_id": "c1", "output": "ok"},
+                {"type": "agent_message", "author": "/root/demo_worker_a", "recipient": "/root",
+                 "content": [{"type": "encrypted_content", "encrypted_content": child_env}]},
+            ],
+        })
+        self.assertEqual(code, 200, r)
+        self.assertEqual(r["status"], "completed")
+        prompt = self.tok.decode(self.engine.last_prompt)
+        self.assertIn("[Compacted context unavailable]", prompt)
+        self.assertIn("Prior assistant note.", prompt)
+        self.assertIn("[Encrypted part unavailable]", prompt)
+        self.assertIn("README checked.", prompt)
+        self.assertNotIn("foreign-compaction-blob", prompt)
+        self.assertNotIn("foreign-opaque-only", prompt)
+        self.assertNotIn("foreign-mixed-secret", prompt)
+
+    def test_foreign_compaction_requires_readable_conversation(self):
+        for kind in ("compaction", "context_compaction"):
+            item = {"type": kind, "encrypted_content": "opaque-provider-history"}
+            for instructions in ("", "Continue the previous task."):
+                with self.subTest(kind=kind, instructions=instructions):
+                    code, r = self.post({"model": "basalt", "instructions": instructions, "input": [item]})
+                    self.assertEqual(code, 400)
+                    self.assertEqual(r["error"]["param"], "input")
+                    self.assertIn("resend readable history or send a new message", r["error"]["message"])
+
+    def test_foreign_compaction_accepts_a_new_user_message(self):
+        code, r = self.post({"model": "basalt", "input": [
+            {"type": "compaction", "encrypted_content": "opaque-provider-history"},
+            {"type": "message", "role": "user", "content": "Read this release note"},
+        ]})
+        self.assertEqual((code, r["status"]), (200, "completed"))
+
     def test_non_streaming_text_with_reasoning(self):
         code, r = self.post({"model": "basalt", "input": "hi", "store": False})
         self.assertEqual(code, 200)
@@ -429,6 +724,52 @@ class ToolRoundTrip(Server):
         second_prompt = self.tok.decode(self.engine.last_prompt)
         self.assertTrue(second_prompt.startswith(first_prompt + CALL + "<|im_end|>"), second_prompt[-600:])
         self.assertIn("<tool_response>\nbefore\n</tool_response>", second_prompt)
+        self.assertEqual(r["output"][-1]["content"][0]["text"], "The file says before.")
+
+    def test_codex_agent_message_streaming_tool_round_trip(self):
+        task_env = (
+            "Message Type: NEW_TASK\nTask name: /root/demo_worker_a\nSender: /root\nPayload:\n"
+            "Check a.txt using exec_command."
+        )
+        task_item = {
+            "type": "agent_message",
+            "id": "am_task_1",
+            "author": "/root",
+            "recipient": "/root/demo_worker_a",
+            "role": "system",
+            "content": [{"type": "encrypted_content", "encrypted_content": task_env}],
+        }
+        code, events = self.post({
+            "model": "basalt",
+            "instructions": "You are a subagent.",
+            "input": [{"type": "additional_tools", "role": "developer", "tools": TOOLS}, task_item],
+            "store": False,
+            "stream": True,
+            "tool_choice": "auto",
+        })
+        self.assertEqual(code, 200, events)
+        types = [e["type"] for e in events]
+        self.assertIn("response.function_call_arguments.delta", types)
+        self.assertIn("response.function_call_arguments.done", types)
+        self.assertEqual(types[-1], "response.completed")
+        output = events[-1]["response"]["output"]
+        fc = next(o for o in output if o["type"] == "function_call")
+        self.assertEqual((fc["name"], json.loads(fc["arguments"]), fc["status"]),
+                         ("exec_command", {"cmd": "cat a.txt"}, "completed"))
+        # Replay the tool output and verify clean continuation
+        code, r = self.post({
+            "model": "basalt",
+            "instructions": "You are a subagent.",
+            "input": [
+                {"type": "additional_tools", "role": "developer", "tools": TOOLS},
+                task_item,
+                *output,
+                {"type": "function_call_output", "call_id": fc["call_id"], "output": "before"},
+            ],
+            "store": False,
+        })
+        self.assertEqual(code, 200, r)
+        self.assertEqual(r["status"], "completed")
         self.assertEqual(r["output"][-1]["content"][0]["text"], "The file says before.")
 
     def test_namespace_and_custom_calls_come_back_under_their_own_names(self):
